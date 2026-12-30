@@ -11,11 +11,13 @@ names the index. an in-memory index keeps nothing between runs, so its file carr
 
 from __future__ import annotations
 
+import inspect
 import json
 from pathlib import Path
 from typing import Annotated, Any, Literal, Union
 
 import yaml
+from openai._types import NotGiven
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -105,6 +107,17 @@ _ENCODERS: dict[type, EncoderType] = {
     LocalEncoder: EncoderType.LOCAL,
 }
 
+# encoder class -> the constructor params a file may hold, written only when they
+# differ from the default. keys and clients are left out: they come from the environment
+_ENCODER_FIELDS: dict[type, tuple[str, ...]] = {
+    OpenAIEncoder: ("dimensions",),
+    AzureOpenAIEncoder: ("deployment_name", "dimensions"),
+    BM25Encoder: ("k1", "b"),
+    FastEmbedEncoder: ("max_length",),
+    BedrockEncoder: ("input_type",),
+    LocalEncoder: ("normalize_embeddings",),
+}
+
 # index type -> its class and the constructor params a file may hold. secrets (api keys,
 # connection strings) are left out on purpose: the index reads them from the environment
 _INDEXES: dict[str, tuple[type[BaseIndex], tuple[str, ...]]] = {
@@ -176,7 +189,10 @@ class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-class EncoderConfig(_Strict):
+class EncoderConfig(BaseModel):
+    # the params depend on the type, so they ride as extra fields and are checked on build
+    model_config = ConfigDict(extra="allow")
+
     type: str
     name: str | None = None
 
@@ -460,16 +476,55 @@ def _encoder_config(encoder: DenseEncoder | SparseEncoder) -> EncoderConfig:
             f"{type(encoder).__name__} can't be saved to a file. a file rebuilds its "
             f"encoder with AutoEncoder, which builds: {', '.join(supported)}"
         )
+    if isinstance(encoder, BM25Encoder) and not encoder._default_tokenizer:
+        raise ValueError(
+            "a BM25Encoder with its own tokenizer can't be saved to a file: the file "
+            "can't hold the tokenizer, so it would load with the default one"
+        )
     name = (
         f"{encoder.type}/{encoder.name}"
         if isinstance(encoder, LiteLLMEncoder)
         else encoder.name
     )
-    return EncoderConfig(type=kind.value, name=name)
+    return EncoderConfig(type=kind.value, name=name, **_encoder_params(encoder))
+
+
+def _encoder_params(encoder: DenseEncoder | SparseEncoder) -> dict[str, Any]:
+    cls = type(encoder)
+    params: dict[str, Any] = {}
+    for field in _ENCODER_FIELDS.get(cls, ()):
+        value = getattr(encoder, field)
+        # an unset openai dimensions is NotGiven: the model's full size
+        if isinstance(value, NotGiven) or value == _encoder_default(cls, field):
+            continue
+        params[field] = value
+    return params
+
+
+def _encoder_default(cls: type, field: str) -> Any:
+    # some encoders default a param in __init__ rather than on the field
+    param = inspect.signature(cls.__init__).parameters.get(field)
+    if param is not None and param.default is not inspect.Parameter.empty:
+        return param.default
+    return cls.model_fields[field].default
 
 
 def _build_encoder(cfg: EncoderConfig) -> DenseEncoder | SparseEncoder:
-    return AutoEncoder(type=cfg.type, name=cfg.name).model
+    params = dict(cfg.model_extra or {})
+    if not params:
+        return AutoEncoder(type=cfg.type, name=cfg.name).model
+    kind = EncoderType(cfg.type)
+    cls = next((c for c, t in _ENCODERS.items() if t is kind), None)
+    fields = _ENCODER_FIELDS.get(cls, ()) if cls is not None else ()
+    unknown = sorted(set(params) - set(fields))
+    if cls is None or unknown:
+        raise ValueError(
+            f"encoder type {cfg.type!r} doesn't take {unknown} from a file "
+            f"(it takes {list(fields)}); keys come from the environment"
+        )
+    if cfg.name is not None:
+        params["name"] = cfg.name
+    return cls(**params)
 
 
 def _index_config(index: BaseIndex) -> IndexConfig:

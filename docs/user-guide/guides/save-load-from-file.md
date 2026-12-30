@@ -124,7 +124,7 @@ A loaded calibrator doesn't come with the labelled queries it was fitted on. If 
 
 ## No secrets in files
 
-Files never hold API keys or connection strings. Encoders are saved as their type and model name, and indexes keep only settings that aren't secret, such as `index_name`, `namespace` and `metric`. When you load a file, the encoder, index and decision model read their keys from the environment, as they do when you build them in code: `OPENAI_API_KEY`, `PINECONE_API_KEY`, `JEV_API_KEY` and so on.
+Files never hold API keys or connection strings. Encoders are saved as their type and model name, plus any setting you changed from its default, such as `dimensions` or BM25's `k1` and `b`, and indexes keep only settings that aren't secret, such as `index_name`, `namespace` and `metric`. When you load a file, the encoder, index and decision model read their keys from the environment, as they do when you build them in code: `OPENAI_API_KEY`, `PINECONE_API_KEY`, `JEV_API_KEY` and so on.
 
 `load_router` refuses a file with an `api_key` written into it.
 
@@ -173,7 +173,7 @@ routers:
 
 ## What can't be saved
 
-Saving fails straight away, rather than on load, for anything the loader couldn't rebuild: a custom router or index, and encoders that can't be rebuilt from a type and a name (your own encoder classes, `HFEndpointEncoder`, `LocalSparseEncoder`). For those, build the router in code.
+Saving fails straight away, rather than on load, for anything the loader couldn't rebuild: a custom router or index, and encoders that can't be rebuilt from a type and a name (your own encoder classes, `HFEndpointEncoder`, `LocalSparseEncoder`, a `BM25Encoder` with its own tokenizer). For those, build the router in code.
 
 Unknown fields are errors, so a typo in a hand-edited file fails loudly instead of being ignored.
 

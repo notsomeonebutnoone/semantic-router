@@ -20,7 +20,12 @@ from semantic_router.decision_models import (
     NaceDecisionModel,
     TypeSafeDecisionModel,
 )
-from semantic_router.encoders import DenseEncoder, OpenAIEncoder, TfidfEncoder
+from semantic_router.encoders import (
+    BM25Encoder,
+    DenseEncoder,
+    OpenAIEncoder,
+    TfidfEncoder,
+)
 from semantic_router.index import LocalIndex, PostgresIndex, QdrantIndex
 from semantic_router.schema import Metric
 
@@ -419,6 +424,60 @@ def test_an_encoder_a_file_cannot_rebuild_is_refused(tmp_path):
     router = IndexedRouter(encoder=FakeEncoder(), routes=ROUTES)
     with pytest.raises(ValueError, match="AutoEncoder"):
         router.to_yaml(path=tmp_path / "router.yaml")
+
+
+@pytest.mark.parametrize("fmt", ["yaml", "json"])
+def test_encoder_settings_round_trip(fmt, tmp_path):
+    # a setting the file dropped would load as its default: here the model's full size
+    router = IndexedRouter(
+        encoder=OpenAIEncoder(name="text-embedding-3-small", dimensions=256),
+        routes=ROUTES,
+        index=LocalIndex(),
+    )
+    path = save(router, tmp_path, fmt)
+    text = path.read_text()
+    data = yaml.safe_load(text) if fmt == "yaml" else json.loads(text)
+    assert data["encoder"] == {
+        "type": "openai",
+        "name": "text-embedding-3-small",
+        "dimensions": 256,
+    }
+    loaded = load_router(path=path)
+    assert isinstance(loaded, IndexedRouter)
+    assert loaded.encoder.dimensions == 256
+    assert to_config(loaded) == to_config(router)
+
+
+def test_bm25_settings_round_trip(mocker):
+    from semantic_router.config import EncoderConfig, _build_encoder, _encoder_config
+
+    # the default tokenizer would be fetched from the Hugging Face hub
+    mocker.patch("semantic_router.encoders.bm25.PretrainedTokenizer")
+    config = _encoder_config(BM25Encoder(k1=0.2, b=0.0))
+    assert config.model_dump(mode="json") == {
+        "type": "bm25",
+        "name": "bm25",
+        "k1": 0.2,
+        "b": 0.0,
+    }
+    built = _build_encoder(EncoderConfig.model_validate(config.model_dump()))
+    assert isinstance(built, BM25Encoder)
+    assert (built.k1, built.b) == (0.2, 0.0)
+
+
+def test_a_bm25_encoder_with_its_own_tokenizer_is_refused(mocker):
+    from semantic_router.config import _encoder_config
+
+    encoder = BM25Encoder(tokenizer=mocker.MagicMock(), use_default_params=False)
+    with pytest.raises(ValueError, match="own tokenizer"):
+        _encoder_config(encoder)
+
+
+def test_a_typo_in_the_encoder_config_is_refused():
+    config = to_config(indexed()).model_dump(mode="json")
+    config["encoder"]["dimension"] = 256
+    with pytest.raises(ValueError, match="dimension"):
+        from_config(config=config)
 
 
 def test_unknown_extension(tmp_path):
